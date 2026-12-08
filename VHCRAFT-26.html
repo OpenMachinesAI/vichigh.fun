@@ -288443,6 +288443,138 @@ Z12aSGrXHoYwXux247w3UelvBftWMZo0Wlbr3iVBUh8E3CfkL+41ZHFc3Qbaqn8YqSFHaWIH21A2KQEL
 			meshWorkerCount: chooseMeshWorkerCount()
 		};
 
+		// VicHigh launcher options must be applied before Minecraft boots.
+		(function () {
+			const params = new URLSearchParams(location.search);
+			const username = params.get("username");
+			const joinServer = params.get("joinServer");
+			const profileKey = "_eaglercraftX.p";
+			const ascii = value => Array.from(value, char => char.charCodeAt(0));
+			const stringBytes = value => [value.length >> 8, value.length & 255, ...ascii(value)];
+			const usernameTag = value => [8, ...stringBytes("username"), ...stringBytes(value)];
+			const freshProfile = value => [
+				10, 0, 0,
+				9, ...stringBytes("capes"), 0, 0, 0, 0, 0,
+				9, ...stringBytes("skins"), 0, 0, 0, 0, 0,
+				3, ...stringBytes("presetCape"), 0, 0, 0, 0,
+				3, ...stringBytes("customCape"), 255, 255, 255, 255,
+				3, ...stringBytes("presetSkin"), 0, 0, 0, 0,
+				3, ...stringBytes("customSkin"), 255, 255, 255, 255,
+				1, ...stringBytes("hideDefaultUsernameWarning26"), 1,
+				...usernameTag(value), 0
+			];
+			function updateProfile(encoded, value, onUsername) {
+				if (!encoded) return freshProfile(value);
+				const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+				const view = new DataView(bytes.buffer);
+				let index = 0;
+				const take = length => {
+					const start = index;
+					if (length < 0 || length > bytes.length - index) throw new Error("Invalid profile length");
+					index += length;
+					return start;
+				};
+				const byte = () => view.getUint8(take(1));
+				const number = () => view.getInt32(take(4));
+				const name = () => {
+					const length = view.getUint16(take(2));
+					const start = take(length);
+					return String.fromCharCode(...bytes.subarray(start, start + length));
+				};
+				function skip(type, depth) {
+					if (depth > 32) throw new Error("Profile is too deeply nested");
+					switch (type) {
+						case 1: take(1); break;
+						case 2: take(2); break;
+						case 3: case 5: take(4); break;
+						case 4: case 6: take(8); break;
+						case 7: take(number()); break;
+						case 8: take(view.getUint16(take(2))); break;
+						case 9: {
+							const item = byte(), count = number();
+							if (count < 0 || count > bytes.length) throw new Error("Invalid profile list");
+							for (let i = 0; i < count; i++) skip(item, depth + 1);
+							break;
+						}
+						case 10:
+							for (let child; (child = byte()) !== 0;) { name(); skip(child, depth + 1); }
+							break;
+						case 11: take(number() * 4); break;
+						case 12: take(number() * 8); break;
+						default: throw new Error("Unknown profile tag");
+					}
+				}
+				if (byte() !== 10) throw new Error("Profile root is not a compound");
+				name();
+				for (;;) {
+					const start = index, type = byte();
+					if (type === 0) return [...bytes.subarray(0, start), ...usernameTag(value), ...bytes.subarray(start)];
+					const key = name();
+					if (type === 8 && key === "username") {
+						const savedUsername = name();
+						onUsername?.(savedUsername);
+						return [...bytes.subarray(0, start), ...usernameTag(value), ...bytes.subarray(index)];
+					}
+					skip(type, 0);
+				}
+			}
+			if (username && /^[A-Za-z0-9_]{3,16}$/.test(username)) {
+				const usernameKey = "_eaglercraftX.username";
+				const storedUsername = btoa(username);
+				let returningToLauncher = false;
+				function rejectUsernameChange() {
+					if (returningToLauncher) return;
+					returningToLauncher = true;
+					if (window.parent !== window) {
+						window.parent.postMessage({ type: "vhcraft:username-change-rejected" }, "*");
+					}
+					// Also end the old client when opened directly or embedded without the launcher.
+					window.setTimeout(() => {
+						const retry = new URL(location.href);
+						retry.searchParams.delete("joinServer");
+						retry.searchParams.set("usernameRejected", "1");
+						location.replace(retry.href);
+					}, window.parent === window ? 0 : 250);
+				}
+
+				function encodeProfile(encoded, onUsername) {
+					let profile;
+					try { profile = updateProfile(encoded, username, onUsername); }
+					catch { profile = freshProfile(username); }
+					let binary = "";
+					for (let i = 0; i < profile.length; i += 8192) {
+						binary += String.fromCharCode(...profile.slice(i, i + 8192));
+					}
+					return btoa(binary);
+				}
+				try {
+					const storage = window.localStorage;
+					const { getItem, setItem } = Storage.prototype;
+					setItem.call(storage, profileKey, encodeProfile(getItem.call(storage, profileKey)));
+					setItem.call(storage, usernameKey, storedUsername);
+					// Keep the launcher name in persisted profiles while allowing skin and cape saves.
+					Storage.prototype.setItem = function (key, value) {
+						if (this === storage) {
+							if (key === profileKey) {
+								value = encodeProfile(value, saved => {
+									if (saved !== username) rejectUsernameChange();
+								});
+							} else if (key === usernameKey) {
+								try {
+									if (atob(value) !== username) rejectUsernameChange();
+								} catch { /* Replace malformed legacy storage without treating it as a rename. */ }
+								value = storedUsername;
+							}
+						}
+						return setItem.call(this, key, value);
+					};
+				}
+				catch (error) { console.warn("Could not store the launch username", error); }
+			}
+			const allowed = new Set(["wss://vhcraft.vichigh.fun", "ws://127.0.0.1:25569", "ws://localhost:25569"]);
+			if (joinServer && allowed.has(joinServer)) window.eaglercraftXOpts.joinServer = joinServer;
+		})();
+
 		// Java updates the early boot UI and harness log.
 		window.__eaglerBoot = function (pct, text) {
 			try { window.__log.push("BOOTSTAGE:" + pct + ":" + text); } catch (e) {}
@@ -288617,6 +288749,21 @@ var TeaVM=TeaVM||{};TeaVM.wasmGC=TeaVM.wasmGC||(()=>{let n=new Map;let e=null;le
 </script>
 	<script type="module">
 		(async () => {
+			const launch = new URL(location.href);
+			if (launch.searchParams.has("usernameRejected")) {
+				launch.searchParams.delete("usernameRejected");
+				const screen = document.createElement("main");
+				screen.style.cssText = "position:fixed;inset:0;display:grid;place-content:center;gap:16px;padding:24px;background:#152218;color:white;text-align:center;font:18px system-ui";
+				const message = document.createElement("p");
+				message.textContent = "Your VHCraft username is set by VicHigh.Fun.";
+				const retry = document.createElement("a");
+				retry.href = launch.href;
+				retry.style.color = "#c8ffad";
+				retry.textContent = "Back to game menu";
+				screen.append(message, retry);
+				document.body.replaceChildren(screen);
+				return;
+			}
 			try {
 				window.__eagPrepareInlineAssets();
 				// Compile once so worker instances can reuse the module.
